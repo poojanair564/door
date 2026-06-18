@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Production Door</title>
+
+  <!-- Phone install support (Add to Home Screen) -->
+  <link rel="manifest" href="manifest.json" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Production Door" />
+  <link rel="apple-touch-icon" href="icon-192.png" />
+
+  <!-- MQTT over WebSockets client (needs internet) -->
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <style>
+    :root {
+      --bg1: #0b1220;
+      --bg2: #1e293b;
+      --locked: #475569;     /* slate when locked */
+      --locked-dark: #334155;
+      --open: #22c55e;       /* green when opened */
+      --open-dark: #16a34a;
+      --danger: #ef4444;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body { height: 100%; }
+    body {
+      margin: 0; color: var(--text);
+      background: radial-gradient(circle at 50% 18%, var(--bg2), var(--bg1) 70%);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; user-select: none;
+    }
+    h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: .5px; }
+    .topic { color: var(--muted); font-size: 13px; margin-bottom: 34px; }
+
+    .status {
+      display: inline-flex; align-items: center; gap: 8px;
+      font-size: 14px; padding: 8px 16px; border-radius: 999px;
+      background: rgba(148,163,184,.15); margin-bottom: 46px;
+    }
+    .dot { width: 11px; height: 11px; border-radius: 50%; background: var(--muted); transition: background .25s; }
+    .dot.connected { background: var(--open); box-shadow: 0 0 10px var(--open); }
+    .dot.error { background: var(--danger); }
+
+    /* ---- the lock button ---- */
+    .btn-wrap { position: relative; display: flex; align-items: center; justify-content: center; }
+    .ring {
+      position: absolute; width: 250px; height: 250px; border-radius: 50%;
+      border: 2px solid rgba(34,197,94,.5); opacity: 0; pointer-events: none;
+    }
+    .open-btn {
+      width: 240px; height: 240px; border: none; border-radius: 50%;
+      background: var(--locked); color: #fff; cursor: pointer;
+      box-shadow: 0 12px 40px rgba(0,0,0,.45);
+      transition: transform .12s, background .35s, box-shadow .35s;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+    }
+    .open-btn .icon { font-size: 78px; line-height: 1; transition: transform .35s; }
+    .open-btn .label { font-size: 22px; font-weight: 700; }
+    .open-btn:active:not(:disabled) { transform: scale(.94); }
+    .open-btn:disabled { opacity: .45; cursor: not-allowed; box-shadow: none; }
+
+    /* opened state */
+    .open-btn.opened {
+      background: var(--open);
+      box-shadow: 0 12px 50px rgba(34,197,94,.6);
+    }
+    .open-btn.opened .icon { transform: rotate(-12deg) scale(1.1); }
+
+    /* ripple ring on open */
+    .ring.go { animation: ripple .7s ease-out; }
+    @keyframes ripple {
+      0%   { opacity: .9; transform: scale(.85); }
+      100% { opacity: 0;  transform: scale(1.25); }
+    }
+
+    .hint { margin-top: 40px; font-size: 14px; color: var(--muted); min-height: 20px; }
+  </style>
+</head>
+<body>
+  <h1>🚪 Production Door</h1>
+  <div class="topic">Room access control</div>
+
+  <div class="status">
+    <span id="dot" class="dot"></span>
+    <span id="statusText">Connecting…</span>
+  </div>
+
+  <div class="btn-wrap">
+    <span id="ring" class="ring"></span>
+    <button id="openBtn" class="open-btn" disabled>
+      <span class="icon" id="icon">🔒</span>
+      <span class="label" id="label">Open Door</span>
+    </button>
+  </div>
+
+  <div id="hint" class="hint"></div>
+
+  <script>
+    // ---- Configuration (must match the ESP32 sketch) ----
+    const BROKER = "wss://broker.emqx.io:8084/mqtt"; // EMQX public broker over secure WebSockets
+    // NOTE: this is the hidden "address" the ESP32 listens on. It MUST stay
+    // identical to mqtt_topic in the Arduino sketch, or the door won't respond.
+    const TOPIC  = "dct/production/door";
+    const OPEN_MS = 3000; // how long to show the "unlocked" state before re-locking the UI
+
+    const dot        = document.getElementById("dot");
+    const statusText = document.getElementById("statusText");
+    const openBtn    = document.getElementById("openBtn");
+    const iconEl     = document.getElementById("icon");
+    const labelEl    = document.getElementById("label");
+    const ring       = document.getElementById("ring");
+    const hint       = document.getElementById("hint");
+
+    let connected = false;
+    let openTimer = null;
+
+    function setStatus(text, state) {
+      statusText.textContent = text;
+      dot.className = "dot" + (state ? " " + state : "");
+    }
+    function flashHint(msg) {
+      hint.textContent = msg;
+      clearTimeout(flashHint._t);
+      flashHint._t = setTimeout(() => (hint.textContent = ""), 2500);
+    }
+
+    function showLocked() {
+      openBtn.classList.remove("opened");
+      iconEl.textContent = "🔒";
+      labelEl.textContent = "Open Door";
+    }
+    function showOpened() {
+      openBtn.classList.add("opened");
+      iconEl.textContent = "🔓";
+      labelEl.textContent = "Opened ✓";
+      // ripple
+      ring.classList.remove("go"); void ring.offsetWidth; ring.classList.add("go");
+      clearTimeout(openTimer);
+      openTimer = setTimeout(showLocked, OPEN_MS);
+    }
+
+    if (typeof mqtt === "undefined") {
+      setStatus("No internet (MQTT library failed to load)", "error");
+    } else {
+      const clientId = "WebDoor-" + Math.random().toString(16).slice(2, 8);
+      const client = mqtt.connect(BROKER, { clientId, clean: true, connectTimeout: 8000 });
+
+      client.on("connect", () => { connected = true; setStatus("Connected", "connected"); openBtn.disabled = false; showLocked(); });
+      client.on("reconnect", () => setStatus("Reconnecting…", null));
+      client.on("error", (err) => { setStatus("Connection error", "error"); flashHint(err.message); });
+      client.on("close",  () => { connected = false; setStatus("Disconnected", "error"); openBtn.disabled = true; });
+
+      openBtn.addEventListener("click", () => {
+        if (!connected) { flashHint("Not connected — try again"); return; }
+        client.publish(TOPIC, "ON");
+        showOpened();
+        flashHint("Open signal sent ✓");
+      });
+    }
+
+    // Enable "Add to Home Screen" (works only when served over https, not file://)
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("sw.js").catch(() => {});
+    }
+  </script>
+</body>
+</html>
